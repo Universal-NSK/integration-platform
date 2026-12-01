@@ -1,201 +1,36 @@
 # NashDom Sync
 
-## Синхронный Bitrix CRM client
+NashDom Sync — ETL-приложение для переноса сведений о строительстве с портала наш.дом.рф в Битрикс24. Один запуск строит план и, если включена запись, добавляет отсутствующие группы компаний, компании с реквизитами и адресами, а также лиды по строительным объектам.
 
-```python
-from nashdom_sync.bitrix_crm import ClientBitrixCRM
+## Порядок работы
 
-client = ClientBitrixCRM(gateway_url="http://bitrix-gateway:8000", timeout=30.0)
-try:
-    companies = client.list_items(4, filter_={"title": "Компания"}, select=["id", "title"])
-finally:
-    client.close()
-```
+| Стадия в `run.json` | Что делает приложение | Артефакт |
+| --- | --- | --- |
+| `INITIALIZATION` | Создаёт каталог прогона, загружает настройки и настраивает журнал. | `run.json`, `nashdom_sync.log` после настройки логирования |
+| `CRM_CONTEXT` | Получает коды полей и типы сущностей, справочники, существующие записи и менеджеров через шлюз либо загружает кеш в режиме без записи. | `crm_context.json` |
+| `EXTRACT` | Через Selenium собирает объекты по регионам, сведения о застройщиках и группах компаний. Использует данные страницы (SSR), ответы XHR и запросы из контекста браузера. Нормализует и проверяет результат. | `extract_result.json` |
+| `TRANSFORM` | Сопоставляет лиды и группы по ID источника, застройщиков по ИНН из реквизитов. Строит и проверяет план создания недостающих записей и связей. | `sync_plan.json` |
+| `LOAD` | Последовательно выполняет план через шлюз. Подставляет CRM ID из предыдущих операций и блокирует зависимые операции при их сбое. | `load_result.json`, если стадия вернула результат |
 
-`gateway_url` — базовый адрес HTTP Gateway, не Bitrix webhook. Клиент сам создаёт
-и закрывает внутренний `GatewayHttpClient`, владеющий синхронным `httpx.Client`.
-DTO и enums находятся в этом приложении; production-код не импортирует Gateway.
+[main.py](src/nashdom_sync/main.py) находит пути через `RuntimePaths`. [orchestrator.py](src/nashdom_sync/orchestrator.py) управляет стадиями, повторным созданием потерянной сессии браузера и сохранением результата. Контракты живут в [contracts/](src/nashdom_sync/contracts/). Разбор источника описан в [заметках по Extract](../../docs/nashdom-sync-data-extraction.md).
 
-Публичные методы:
+[ClientBitrixCRM](src/nashdom_sync/bitrix_crm/client.py) использует локальный HTTP API [шлюза](../../services/bitrix_gateway/README.md). Клиент передаёт `safe` для чтения и `never` для создания. Для списков он передаёт курсор Bitrix `next` как `start` следующего запроса до конца выдачи.
 
-- `profile() -> Dict[str, Any]`
-- `list_items(entity_type_id: int, *, filter_=None, select=None) -> List[Dict[str, Any]]`
-- `get_item_fields(entity_type_id: int) -> Dict[str, Any]`
-- `list_statuses(entity_id: str) -> List[Dict[str, Any]]`
-- `list_users(*, filter_=None) -> List[Dict[str, Any]]`
-- `list_requisite_presets() -> List[Dict[str, Any]]`
-- `list_requisites(*, filter_=None) -> List[Dict[str, Any]]`
-- `list_addresses(*, filter_=None) -> List[Dict[str, Any]]`
-- `get_address_fields() -> Dict[str, Any]`
-- `list_address_types() -> List[Dict[str, Any]]`
-- `list_owner_types() -> List[Dict[str, Any]]`
-- `add_item(entity_type_id: int, fields: Dict[str, Any]) -> int`
-- `add_requisite(fields: Dict[str, Any]) -> int`
-- `add_address(fields: Dict[str, Any]) -> None`
-- `close() -> None`
+## Конфигурация
 
-Фильтры имеют тип `Optional[Dict[str, Any]]`, `select` — `Optional[List[str]]`.
-Чтение использует `SAFE`, создание — `NEVER`. Локальных повторов HTTP-запроса нет:
-политика исполняется только Gateway. `FAILED` преобразуется в
-`BitrixRequestFailedError`, `UNKNOWN` — в `BitrixRequestUnknownError`; последний
-не означает доказанную неудачу записи и не разрешает повторить её автоматически.
-Сбой HTTP Gateway, некорректный JSON или ответ — `BitrixGatewayError`.
+[`config/sync.toml`](../../config/sync.toml) задаёт `[logging]` и `[bitrix]` с адресом и тайм-аутом шлюза. [`config/sync.region_slugs.toml`](../../config/sync.region_slugs.toml) хранит коды, названия и slug регионов. Четыре обязательных файла прогона хранятся в `%PROGRAMDATA%\Universal\IntegrationPlatform`.
 
-Сообщения исключений включают метод, статус, HTTP-код, допустимый код ошибки и
-число попыток. Произвольный `error_message` сервера скрывается целиком, поскольку
-может содержать секреты или отражённый payload; нестандартный `error_code` также
-скрывается. Клиент не логирует payload и не выводит URL из исключений HTTPX.
+| Файл в ProgramData | Содержимое |
+| --- | --- |
+| `sync.browser.toml` | Браузер, драйвер, тайм-ауты и попытки запуска и восстановления сессии. |
+| `sync.extract.toml` | Лимит объектов на регион, ожидание элементов и повторы навигации. |
+| `sync.manager-region.toml` | Менеджер по умолчанию и назначения по кодам регионов. |
+| `sync.execution.toml` | Флаг записи в Битрикс24. |
 
-Пагинация скрыта: верхнеуровневый `next` из Bitrix `data` передаётся как `start`.
-Отсутствие `next` завершает обход; `total` не используется для вычисления курсора.
-Нецелый, неположительный либо не возрастающий курсор вызывает ошибку.
-`crm.item.list` разбирается через `result.items`, остальные постраничные методы —
-через `result`. Справочники `crm.enum.*` возвращают весь `result` без пагинации.
-`get_item_fields` возвращает `result.fields`, `get_address_fields` — `result`.
+[SettingsProvider](src/nashdom_sync/providers/settings_provider/provider.py) объединяет настройки и отклоняет повторное определение одного ключа. Итог проверяется по [`SyncSettings`](src/nashdom_sync/contracts/settings.py). Список `extract.nashdom.regions` вычисляется из `region.assignment` и каталога slug. Назначение кода вне каталога вызывает ошибку, регионы без slug пропускаются.
 
-Поля передаются без переименования и нормализации: используйте `ADDRESS_2` для
-строки адреса, а ИНН/КПП/ОГРН передавайте строками, сохраняя ведущие нули.
-`user.get` получает фильтр под ключом `FILTER`, остальные методы — `filter`.
-Формы `user.get` и `crm.item.fields` дополнительно сверены с документацией:
+Пример `sync.browser.toml` с путями относительно каталога платформы в ProgramData. Подставьте пути к совместимой паре Chrome и ChromeDriver. Если пути ещё находятся в `sync.paths.toml`, перенесите их в `sync.browser.toml`.
 
-- https://apidocs.bitrix24.ru/api-reference/user/user-get.html
-- https://apidocs.bitrix24.ru/api-reference/crm/universal/crm-item-fields.html
-
-## Тесты и граница реального Bitrix
-
-Из корня workspace, в окружении Python 3.8 со всеми workspace packages:
-
-```powershell
-.venv/Scripts/python.exe -m pytest apps/nashdom_sync/tests/unit
-.venv/Scripts/python.exe -m pytest apps/nashdom_sync/tests -m gateway_integration
-.venv/Scripts/python.exe -m pytest -m "not bitrix_live and not nashdom_live and not browser"
-.venv/Scripts/pyright.exe --pythonpath .venv/Scripts/python.exe
-```
-
-Unit-тесты блокируют реальные соединения и используют fake Gateway/MockTransport.
-`gateway_integration` поднимает настоящий FastAPI Gateway на случайном loopback
-порту; Dispatcher, Executor, RateLimiter настоящие, Bitrix transport всегда fake.
-Production transport и внешние соединения заблокированы. Production secrets не
-используются. Создание CRM-объектов проверяется только на этих двух уровнях.
-
-Live-тесты находятся в `tests/live/test_bitrix_readonly.py`, содержат только
-`profile`, `crm.enum.ownertype`, `crm.item.fields`. По умолчанию они пропускаются.
-Даже при `RUN_BITRIX_LIVE=1` обычный pytest пропускает их: требуется также точный
-выбор `-m bitrix_live` и `BITRIX_GATEWAY_URL`. Конфигурация и secrets автоматически
-не читаются. Запуск разрешён только после явного согласия пользователя.
-Live-write тестов нет. В рамках реализации live-тесты не выполнялись.
-
-## Подтверждённые расхождения с L4
-
-Архитектура и композиция сохранены; диаграмма не изменялась. По подтверждению
-пользователя исправлены устаревшие сигнатуры:
-
-- `plofile` → `profile`;
-- `_list_items` → публичный `list_items`;
-- `filter` → `filter_`;
-- `list_statuses(entity_type_id: int)` → `list_statuses(entity_id: str)`;
-- `list_requisites(*, entity_type_id: int)` → `list_requisites(*, filter_=None)`;
-- `list_address_type` → `list_address_types`;
-- `list_addresses` принимает keyword-only `filter_` по заданию;
-- `GatewayHttpClient.call` возвращает `GatewayCallResult`, а private
-  `ClientBitrixCRM._call` возвращает `data` или выбрасывает исключение;
-- добавлен private helper `_call_all_pages`.
-
-
-## CrmProvider
-
-`CrmProvider(bitrix_client_settings: BitrixClientSettings)` из
-`nashdom_sync.providers.crm_provider` предоставляет единственный публичный метод
-`provide(region_settings: RegionSettings) -> CrmContext`. Каждый вызов создаёт
-принадлежащий Provider клиент и закрывает его в `finally`; повторные последовательные
-вызовы допустимы. Один экземпляр не предназначен для конкурентных вызовов.
-Контракты — frozen dataclass в `contracts/crm.py`.
-
-`providers/crm_provider/fields.py` содержит FieldSpec и точные метаданные восьми
-полей, предоставленные владельцем портала 24.09.2026. Основной поиск — exact title.
-При нескольких совпадениях upperName проверяется только среди них; при отсутствии
-title — среди всех полей. Только уникальный fallback успешен и пишет WARNING
-`crm_field_upper_name_fallback` через platform_logging с причиной `title_missing`
-или `title_ambiguous`, без данных записей и секретов. Адрес лида — пользовательское
-поле «Адрес», адрес реквизитов — системный ADDRESS_2.
-
-SPA «Группа компаний» разрешается по NAME из существующего `list_owner_types()`.
-Этот метод возвращает именно entityTypeId, включая SPA:
-https://apidocs.bitrix24.ru/api-reference/crm/auxiliary/enum/crm-enum-owner-type.html
-Дополнительный crm.type.list не требуется. Стандартные типы — lead=1, company=4,
-requisite=8. Справочники соответствуют `docs/запросы.md`; для SOURCE, INDUSTRY и
-COMPANY_TYPE используется STATUS_ID, а не ID записи справочника. «Жилое»/«Нежилое»
-передаются строками: поле «Тип объекта» имеет type=string.
-
-Клиент дополнен только `search_users(query: str) -> List[Dict[str, Any]]`:
-user.search с FILTER[FIND], полной пагинацией и SAFE retry.
-https://apidocs.bitrix24.ru/api-reference/user/user-search.html
-Менеджер сопоставляется по LAST_NAME NAME SECOND_NAME с нормализацией пробелов и
-регистра, без fuzzy matching. При наличии ACTIVE и USER_TYPE исключаются неактивные
-и не-employee. configured_name сохраняется для Transform; одинаковые строки
-конфигурации запрашиваются один раз.
-
-Existing содержит все записи выбранных типов. Отсутствующие source ID не
-отфильтровываются: по контракту это ошибка. Целочисленные double (42.0/"42.00")
-нормализуются, дробные ID, bool и повторные source ID отклоняются.
-
-Доменные ошибки: CrmProviderError, CrmMissingSemanticError,
-CrmAmbiguousSemanticError, CrmInvalidDataError. Обязательная стадия либо успешна
-полностью, либо provide поднимает ошибку; частичный контекст не возвращается.
-Тесты Provider находятся в tests/unit/test_crm_provider.py; сеть в unit-тестах
-блокируется общей fixture. Transform, Load и C4 не изменены.
-
-## Оркестратор до Load
-
-Production entrypoint: `nashdom-sync` → `nashdom_sync.main:main`.
-`main()` определяет `RuntimePaths.from_project(start=Path(__file__))` и вызывает
-`nashdom_sync.orchestrator.SyncOrchestrator().run(paths) -> None`.
-
-Каждый запуск создаёт один каталог `nashdom_sync/<timestamp>[_N]` в ProgramData
-и начинает `run.json` до чтения настроек. В `INITIALIZATION` локально создаются
-SettingsProvider, BrowserProvider, ExtractService и TransformService; затем
-читаются настройки, настраивается логирование и создаётся CrmProvider.
-Обязательный блок `[logging]` в `config/sync.toml` задаёт `level`, `console`,
-`log_payloads`, `max_bytes > 0`, `backup_count >= 0`.
-
-Далее последовательно выполняются `CRM_CONTEXT` → `EXTRACT` → `TRANSFORM`.
-Каждая стадия начинается с обновления manifest и завершается только после
-сохранения своего снимка: `crm_context.json`, `extract_result.json`, `sync_plan.json`.
-Transform получает исходные объекты в памяти. Extract получает `settings.extract`
-согласно существующему API `ExtractService`, который сам использует `.nashdom`.
-Load не выполняется; успех означает `COMPLETED / TRANSFORM`.
-
-Браузер запускается только в EXTRACT и закрывается оркестратором после Extract.
-Ошибка закрытия после успешного Extract останавливает запуск. При ошибке Extract
-сбой закрытия подавляется, чтобы сохранить исходное исключение.
-
-Файл `nashdom_sync.log` находится рядом с manifest и снимками. Пространство
-логгера `nashdom_sync` принимает события дочерних компонентов. Оркестратор пишет
-`sync_started`, `stage_started`, `stage_completed`, `sync_completed`, `sync_failed`
-с `run_id`, `stage`, `duration_seconds`; при ошибке добавляет только `exception_type`,
-без текста исключения и payload. Обычные события имеют уровень INFO, ошибки ERROR;
-фильтрация следует настройке `logging.level`. Начальные события записываются
-после настройки логгера, продолжительность INITIALIZATION включает чтение настроек.
-
-Предметные исключения выходят без обёртки. Только ошибка настройки логирования
-получает `LoggingInitializationError(SyncOrchestratorError)` с исходной причиной.
-Ошибки создания каталога сохраняют исходный тип. Если хранилище уже начато,
-ошибка приводит к попытке записать `FAILED`, текущую стадию и конкретный тип.
-Сбой записи `sync_failed` или `mark_failed` не подменяет первичную ошибку;
-при недоступности диска обновление manifest не гарантируется. При ошибке настроек
-лог-файла может ещё не быть. Сбои создания каталога или начального manifest
-происходят до появления рабочего хранилища.
-
-
-## Private browser/extract runtime settings
-
-После обновления создайте `sync.browser.toml` и `sync.extract.toml` в
-`C:\ProgramData\Universal\IntegrationPlatform`. Все поля обязательны;
-невалидные или отсутствующие настройки останавливают запуск до создания браузера.
-Старый `sync.paths.toml` больше не используется; перенесите browser_path/driver_path
-в sync.browser.toml. Реальные private файлы не включаются в Git и не удаляются миграцией.
-
-`sync.browser.toml`:
 ```toml
 [browser]
 headless = false
@@ -213,7 +48,8 @@ extract_session_max_attempts = 2
 extract_session_retry_delay_seconds = 10.0
 ```
 
-`sync.extract.toml`:
+Пример `sync.extract.toml`.
+
 ```toml
 [extract.nashdom]
 objects_to_parse_count = 20
@@ -222,79 +58,39 @@ navigation_max_attempts = 3
 navigation_retry_delay_seconds = 10.0
 ```
 
-Browser paths разрешаются относительно ProgramData. Private layout также включает
-`sync.manager-region.toml`, `sync.execution.toml`, `bitrix.secrets.toml`.
-Tracked `config/sync.toml` содержит только logging/bitrix;
-`config/sync.region_slugs.toml` остаётся tracked.
+Пример `sync.manager-region.toml`. Замените условные имена на ФИО сотрудников CRM и добавьте нужные коды из каталога.
 
-BrowserProvider задаёт page-load/script timeouts, стратегию загрузки и viewport.
-Images блокируются только при disable_images=true. JavaScript сохраняется.
-Chrome получает --disable-background-networking, --disable-component-update,
---disable-default-apps, --disable-extensions, --disable-sync, --no-first-run;
---headless=new добавляется только при headless=true.
+```toml
+[region]
+default_assigned_by_name = "Фамилия Имя Отчество"
 
-Все WebDriverWait используют element_wait_timeout_seconds. Восстановление разделено
-на три уровня; SettingsProvider только загружает и валидирует policy:
+[region.assignment]
+54 = "Фамилия Имя Отчество"
+```
 
-1. BrowserProvider: `launch_max_attempts=3` — всего три попытки создать готовый
-   WebDriver, включая настройку page/script timeout. Каждая попытка создаёт новый
-   Service. При ошибке driver.quit/service.stop выполняются best-effort, без
-   глобального завершения процессов. Последняя ошибка становится BrowserLaunchError
-   с исходной cause. `launch_retry_delay_seconds=10.0` — пауза только между попытками.
-   События: `browser_launch_retry` (безопасная категория) и `browser_started`
-   (номер успешной попытки и длительность).
-2. NashDomClient: navigation retry для driver.get
-   (регион, browser-context, developer detail, company-group detail):
-3 — общее число попыток, включая первую, с 10 секундами между попытками.
-Повторяются TimeoutException и WebDriverException с net::ERR_*, timed out/timeout.
-DOM/JSON/contract errors, отсутствие __NEXT_DATA__, challenge и неизвестные
-WebDriver errors не повторяются. После transient failure выполняется best-effort
-window.stop(); WARNING nashdom_navigation_retry содержит только безопасные metadata.
-3. SyncOrchestrator: `extract_session_max_attempts=2` — максимум две сессии для
-   EXTRACT, исходная и один полный повтор с новым WebDriver, только при
-   BrowserSessionUnavailableError. NashDomClient классифицирует локальные
-   localhost/127.0.0.1/::1 ReadTimeoutError, NewConnectionError и MaxRetryError
-   с connection/timeout/protocol cause, а также явные Selenium сообщения:
-   invalid session id, chrome not reachable, disconnected, not connected to DevTools,
-   session deleted because of page crash, tab crashed. TimeoutException и net::ERR_*
-   сохраняют navigation semantics. Неизвестные WebDriver errors, DOM/JSON и challenge
-   не запускают новую сессию. `extract_session_retry_delay_seconds=10.0` применяется
-   только между сессиями; событие `browser_session_restart` указывает номер следующей.
-   Сначала выполняется best-effort quit; ошибка cleanup не маскирует ошибку Extract.
-   После успешного Extract обычная ошибка quit остаётся ошибкой запуска.
-   CRM_CONTEXT читается один раз; Transform/Load выполняются после успешного Extract.
-   Частичные результаты не сохраняются. Исчерпание сессий даёт FAILED / EXTRACT.
+Пример `sync.execution.toml` для подготовки плана.
 
-Новые четыре browser-поля обязательны без defaults: attempts — StrictInt >= 1,
-delays — конечные StrictFloat >= 0; неизвестные поля запрещены. Добавьте их в
-существующий private файл перед запуском. Timeout значения 120/60/60 не меняются.
-ExtractService остаётся координатором объектов, застройщиков, групп и валидации.
-Отдельного region/fetch/XHR retry нет; при смерти сессии повторяется весь Extract.
+```toml
+[execution]
+load_enabled = false
+```
 
-Developer `props.pageProps.id` использует общий route helper: int и numeric string
-эквивалентны (включая ведущие нули); bool, float и несовпадающий ID отклоняются.
-SourceDataValidator требует хотя бы один объект для каждого запрошенного региона,
-сохраняя duplicate/unexpected проверки; меньший размер региона допустим. Пустой
-запрошенный регион вызывает SourceDataValidationError, без retry.
-После полного извлечения каждого региона NashDomClient пишет
-`nashdom_region_extracted`: region_code, objects_received (включая 0), duration_seconds
-от navigation до normalization. Новые события не содержат URL, payload и тексты ошибок.
+## Запуск и диагностика
 
-## Необязательный тестовый кеш CRM context
+После [установки окружения](../../README.md#развёртывание) запустите `deploy\run-sync.cmd` из корня checkout. Этот же скрипт вызывается Планировщиком заданий Windows. Точка входа в dev-окружении — `uv run --no-sync nashdom-sync`.
 
-`C:\ProgramData\Universal\IntegrationPlatform\crm_context.json` — приватный
-OPTIONAL test cache. Можно взять `crm_context.json` из успешного запуска и
-скопировать в корень ProgramData. Путь определяется через
-`paths.program_data_file("crm_context.json")`; отдельной настройки нет.
+- При `load_enabled = false` приложение завершает прогон после `TRANSFORM`. Для CRM-контекста оно читает `crm_context.json` из корня ProgramData, если файл присутствует. В качестве кеша можно использовать одноимённый артефакт совместимого прогона. Повреждённый или несовместимый кеш останавливает запуск. При отсутствии кеша контекст читается через шлюз. Extract в обоих случаях обращается к наш.дом.рф.
+- При `load_enabled = true` приложение получает свежий CRM-контекст через шлюз и выполняет Load. При результате `FAILED` или `UNKNOWN` зависимые операции получают `BLOCKED`, независимые продолжаются. Если есть операции со статусом, отличным от `SUCCESS`, оркестратор сохраняет результат и завершает запуск ошибкой `LoadIncompleteError`. Успешные записи остаются в CRM. Перед повторным прогоном после частичного сбоя проверьте CRM, особенно операции с `UNKNOWN` и компании, у которых могло не создаться реквизитов с ИНН.
 
-Кеш используется только при `execution.load_enabled=false`. При `true` он
-игнорируется и context всегда загружается из CRM API. Удаление файла заставляет
-следующий тестовый запуск загрузить актуальный context из CRM.
+Каталог прогона находится в `%PROGRAMDATA%\Universal\IntegrationPlatform\nashdom_sync\<timestamp>[_N]`. Для диагностики начните с `run.json`, который содержит статус, последнюю стадию и тип ошибки. Затем откройте журнал и соответствующий артефакт. Снимки могут содержать данные CRM, поэтому передавайте их только по разрешённым каналам. Формат снимков описан в [run_artifacts](src/nashdom_sync/run_artifacts/README.md).
 
-Формат совпадает с артефактом запуска: `{"schema_version": 1, "data": {...}}`.
-Конверт и DTO проверяются общим reader; текущий запуск получает новый артефакт
-через `RunArtifactStore.save_crm_context()`, а не копирование байтов.
-Повреждённый или несовместимый кеш завершает запуск на `CRM_CONTEXT` без
-автоматического перехода к API. Кеш может устареть и предназначен только для
-тестовых прогонов Extract/Transform без Load. Событие INFO `crm_context_source`
-содержит `source=cache` или `source=api`, без содержимого кеша и полного пути.
+## Проверки
+
+Из корня workspace в [dev-окружении](../../README.md#разработка).
+
+```powershell
+uv run --no-sync pytest apps/nashdom_sync -m "not bitrix_live and not nashdom_live and not browser"
+uv run --no-sync pytest apps/nashdom_sync -m gateway_integration
+```
+
+`gateway_integration` поднимает локальный HTTP-шлюз с подменённым транспортом Bitrix. `browser` и `nashdom_live` проверяют реальный браузер и сайт. `bitrix_live` читает реальную CRM через явно заданный адрес шлюза. В эту группу входит опциональный экспорт лидов и компаний, который сохраняет данные локально. Эти проверки включаются отдельно.
